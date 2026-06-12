@@ -1,0 +1,17 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* FullCalendar overrides */
+.fc .fc-button {
+  @apply capitalize font-medium;
+}
+.fc .fc-event {
+  @apply cursor-pointer;
+}
+.fc .fc-daygrid-event {
+  @apply rounded px-1 text-xs font-medium;
+}
+.fc-day-today {
+  background-color: #eff6ff !important;
+}
