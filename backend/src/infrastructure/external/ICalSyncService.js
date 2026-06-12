@@ -24,6 +24,31 @@ const BLOCKED_RANGES = [
   /^::$/,
 ];
 
+// Returns the first safe resolved IP for the hostname, or throws.
+async function resolveToSafeIp(host) {
+  if (net.isIP(host)) {
+    if (BLOCKED_RANGES.some((re) => re.test(host))) {
+      throw new Error('Feed URL resolves to a blocked address');
+    }
+    return host;
+  }
+
+  let addresses;
+  try {
+    addresses = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error('Feed URL hostname could not be resolved');
+  }
+
+  for (const { address } of addresses) {
+    if (BLOCKED_RANGES.some((re) => re.test(address))) {
+      throw new Error('Feed URL resolves to a blocked address');
+    }
+  }
+
+  return addresses[0].address;
+}
+
 async function validateUrl(rawUrl) {
   let parsed;
   try {
@@ -37,37 +62,28 @@ async function validateUrl(rawUrl) {
   }
 
   const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-
-  // Reject numeric IP literals directly without DNS
-  if (net.isIP(host)) {
-    if (BLOCKED_RANGES.some((re) => re.test(host))) {
-      throw new Error('Feed URL resolves to a blocked address');
-    }
-    return;
-  }
-
-  // Resolve hostname and check every returned address
-  let addresses;
-  try {
-    addresses = await dns.lookup(host, { all: true });
-  } catch {
-    throw new Error('Feed URL hostname could not be resolved');
-  }
-
-  for (const { address } of addresses) {
-    if (BLOCKED_RANGES.some((re) => re.test(address))) {
-      throw new Error('Feed URL resolves to a blocked address');
-    }
-  }
+  return { parsed, host, ip: await resolveToSafeIp(host) };
 }
 
-function fetchWithLimit(rawUrl, maxBytes = 10 * 1024 * 1024, timeoutMs = 15000) {
+function fetchWithLimit({ parsed, host, ip }, maxBytes = 10 * 1024 * 1024, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(rawUrl);
-    const lib = parsed.protocol === 'https:' ? https : http;
+    const isHttps = parsed.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const port = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80);
 
-    const req = lib.get(rawUrl, { maxRedirects: 0 }, (res) => {
-      // Disallow redirects — each hop must be independently validated
+    // Connect directly to the validated IP — prevents a second DNS lookup
+    // (DNS rebinding). Pass the original hostname as Host header and SNI so
+    // TLS certificates and virtual hosting work correctly.
+    const options = {
+      host: ip,
+      port,
+      path: (parsed.pathname || '/') + (parsed.search || ''),
+      headers: { Host: host },
+      ...(isHttps ? { servername: host } : {}),
+    };
+
+    const req = lib.get(options, (res) => {
+      // Reject redirects — the redirect target would need independent validation
       if (res.statusCode >= 300 && res.statusCode < 400) {
         req.destroy();
         return reject(new Error('Redirects are not followed for feed URLs'));
@@ -113,9 +129,9 @@ const toDateStr = (dt) => {
 
 class ICalSyncService {
   async fetchEvents(url) {
-    await validateUrl(url);
+    const validated = await validateUrl(url);
 
-    const body = await fetchWithLimit(url);
+    const body = await fetchWithLimit(validated);
     const raw = await nodeIcal.async.parseICS(body);
 
     const bookings = [];
